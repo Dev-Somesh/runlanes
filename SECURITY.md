@@ -46,6 +46,8 @@ Reports of these are wanted:
 - Reads outside the transcript directories and the project being inspected,
   including through paths scraped out of a transcript.
 - The server listening more widely than the flags asked for.
+- Another website reading from the console, sharing it or stopping it through
+  the reader's browser. Versions up to 0.5.2 allowed this.
 - An export containing documents, which it is supposed to strip, or `--redact`
   leaving prompt-derived run titles behind.
 - `--install-skill` writing outside the project it was pointed at.

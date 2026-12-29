@@ -49,7 +49,9 @@ fourteen runs, captured from an actual day's work.
 
 ### Shared files
 
-A bipartite graph linking runs to the files two or more of them touched.
+A bipartite graph linking runs to the files two or more of them touched. While
+agents are running, each has a marker that travels to the file it touched most
+recently, following the transcript rather than guessing what comes next.
 
 ![Shared files: which runs touched the same file](https://raw.githubusercontent.com/Dev-Somesh/runlanes/main/docs/screenshots/console-shared-files.png)
 
@@ -271,6 +273,12 @@ far more tokens, so leaving them out of the dollar figure understated real
 spend. Cache writes are billed above the input rate, not at it. The four
 classes are priced separately; the headline is unchanged.
 
+**A reply is counted once.** Claude Code writes one line per content block and
+repeats the whole reply's usage on each, so adding up lines counts a reply with
+two tool calls several times. Versions up to 0.5.2 did that. Totals, turns and
+costs for Claude Code read lower after upgrading, and the lower figure is the
+right one.
+
 **Agent time is summed per run**, so it exceeds wall-clock wherever runs
 overlapped. The interface says so rather than implying elapsed duration.
 
@@ -308,6 +316,11 @@ PATH, a public internet URL. Anyone who can open a live URL can read the
 transcripts, and can stop sharing from the same page. runlanes does not bundle
 a tunnel client and does not start one unless you ask.
 
+Other websites cannot use the console through your browser. Requests that come
+from another site are refused, and so are requests for a host name runlanes does
+not recognise. If you put your own proxy or tunnel in front of it, open it by IP
+address or use `--tunnel`.
+
 ### What an export carries
 
 `--export` writes a single file that is easy to attach to a pull request, so it
@@ -325,6 +338,9 @@ measurement the file exists to show:
 ```bash
 npx runlanes --export out.html --redact
 ```
+
+The page offers the same choice as **Export** and **Export redacted**. Neither
+includes the project's absolute path or this machine's network addresses.
 
 Either way the export says what it wrote, so the choice is in front of you at
 the moment you make it rather than in this README:
