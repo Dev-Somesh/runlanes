@@ -137,3 +137,66 @@ test("current is the session doing the work, not the newest to open", async () =
 
   assert.equal(pickCurrent([]), null);
 });
+
+test("another website cannot reach the console through the browser", async () => {
+  const http = await import("node:http");
+  const app = createApp({ cwd: process.cwd(), port: 0, lan: false });
+  const { port } = await app.start();
+  const ask = (method, url, headers = {}, body = "") =>
+    new Promise((resolve, reject) => {
+      const req = http.request({ host: "127.0.0.1", port, method, path: url, headers }, (res) => {
+        res.resume();
+        res.on("end", () => resolve(res.statusCode));
+      });
+      req.on("error", reject);
+      req.end(body);
+    });
+  const off = '{"on":false}';
+  try {
+    // /api/stop would end this process, so a refusal here is also survival.
+    assert.equal(await ask("POST", "/api/stop", { Origin: "https://evil.example" }), 403);
+    assert.equal(await ask("POST", "/api/lan", { Origin: "https://evil.example", "Content-Type": "text/plain" }, '{"on":true,"tunnel":false}'), 403);
+    assert.equal(await ask("POST", "/api/lan", { Origin: "null" }, off), 403);
+    // Another local app is another origin too.
+    assert.equal(await ask("POST", "/api/lan", { Origin: "http://127.0.0.1:1" }, off), 403);
+    assert.equal(app.access().lan, false);
+
+    assert.equal(await ask("GET", "/api/state", { Host: "evil.example" }), 403);
+    assert.equal(await ask("GET", "/", { Host: `localhost.evil.example:${port}` }), 403);
+
+    assert.equal(await ask("GET", "/", { Host: `localhost:${port}` }), 200);
+    assert.equal(await ask("POST", "/api/lan", { Origin: `http://127.0.0.1:${port}` }, off), 200);
+    assert.equal(await ask("GET", "/"), 200);
+  } finally {
+    await app.close();
+  }
+});
+
+test("the page still works over the LAN and through its own tunnel", async () => {
+  const { refusal } = await import("../src/server.js");
+  const post = (host, origin) => ({ method: "POST", headers: { host, origin } });
+  assert.equal(refusal(post("192.168.1.9:4180", "http://192.168.1.9:4180")), null);
+  assert.equal(refusal(post("[::1]:4180", "http://[::1]:4180")), null);
+  assert.equal(refusal(post("my-mac.local:4180", "http://my-mac.local:4180")), null);
+  const url = "https://abc.trycloudflare.com";
+  assert.equal(refusal(post("abc.trycloudflare.com", url), url), null);
+  assert.ok(refusal(post("abc.trycloudflare.com", url)), "a tunnel we did not open is not ours");
+});
+
+test("the page can export a redacted snapshot, and no export carries this machine", async () => {
+  const app = createApp({ cwd: process.cwd(), port: 0, lan: false });
+  const { port } = await app.start();
+  try {
+    for (const q of ["", "?redact=1"]) {
+      const res = await fetch(`http://127.0.0.1:${port}/api/export${q}`);
+      assert.equal(res.status, 200);
+      assert.match(res.headers.get("content-disposition"), q ? /runlanes-redacted\.html/ : /runlanes\.html/);
+      const s = JSON.parse((await res.text()).match(/window\.__SNAPSHOT__=(.*?);<\/script>/s)[1]);
+      assert.equal(s.cwd, s.project);
+      assert.deepEqual(s.access.urls, []);
+      if (q) for (const r of s.sessions.flatMap((x) => x.runs)) assert.match(r.name, /^Run \d+$/);
+    }
+  } finally {
+    await app.close();
+  }
+});
