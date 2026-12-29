@@ -28,6 +28,18 @@ const flag = (name, fallback) => {
 };
 const has = (name) => argv.includes(`--${name}`);
 
+/**
+ * Exit once stdout has been handed over in full. Writes to a pipe can be
+ * asynchronous, and process.exit() drops whatever is still queued, which cut
+ * `--json | jq` off part way through on larger projects.
+ */
+async function exitAfterOutput() {
+  // A reader that closes early (`| head`) is not an error worth a stack trace.
+  process.stdout.on("error", () => {});
+  await new Promise((resolve) => process.stdout.write("", resolve));
+  process.exit(0);
+}
+
 if (has("help") || has("h")) {
   console.log(`
   runlanes — see what your coding agents actually did
@@ -59,7 +71,7 @@ if (has("help") || has("h")) {
   A public tunnel uses a binary already on this machine (ngrok or cloudflared).
   Nothing is bundled and nothing is sent unless you opt in.
 `);
-  process.exit(0);
+  await exitAfterOutput();
 }
 
 const cwd = flag("dir", process.cwd());
@@ -89,7 +101,7 @@ if (has("detach") || has("background")) {
   console.log(`runlanes running in background (pid ${child.pid})`);
   printAccess(info);
   console.log(`  Stop from the page or: kill ${child.pid}\n`);
-  process.exit(0);
+  await exitAfterOutput();
 }
 
 if (has("sources")) {
@@ -99,7 +111,7 @@ if (has("sources")) {
     process.exit(1);
   }
   for (const s of found) console.log(`${s.id}\t${s.label}`);
-  process.exit(0);
+  await exitAfterOutput();
 }
 
 if (has("since") && parseSince(since) == null) {
@@ -109,7 +121,7 @@ if (has("since") && parseSince(since) == null) {
 
 if (has("skill")) {
   console.log(SKILL_BODY);
-  process.exit(0);
+  await exitAfterOutput();
 }
 
 if (has("install-skill")) {
@@ -133,12 +145,12 @@ if (has("install-skill")) {
     for (const t of notes) console.log(`  ${t.label}: ${t.note}`);
   }
   console.log(`\n  Ask your agent: "set up runlanes and open the dashboard"\n`);
-  process.exit(0);
+  await exitAfterOutput();
 }
 
 if (has("json")) {
   console.log(JSON.stringify(buildState(cwd, { docs, since }), null, 2));
-  process.exit(0);
+  await exitAfterOutput();
 }
 
 if (has("export")) {
@@ -163,7 +175,7 @@ if (has("export")) {
         `Read it before posting it somewhere public, or re-run with --redact.`
     );
   }
-  process.exit(0);
+  await exitAfterOutput();
 }
 
 const state = buildState(cwd, { docs, since });
