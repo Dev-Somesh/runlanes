@@ -70,6 +70,11 @@ header{padding:26px 0 0}
 .card h2{margin:0 0 2px;font-size:.78rem;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:var(--dim)}
 .card .hint{font-size:.82rem;color:var(--faint);margin:0 0 12px;max-width:80ch;line-height:1.6}
 svg{display:block;width:100%}
+/* One dash period per cycle, so the loop has no visible seam. */
+@keyframes flow{to{stroke-dashoffset:-12}}
+.flow{stroke-dasharray:3 9;stroke-linecap:round;animation:flow 900ms linear infinite}
+.flow.in{animation-direction:reverse}
+@media (prefers-reduced-motion:reduce){.flow{animation:none}}
 
 .run{border:1px solid var(--line);background:var(--panel);margin-bottom:10px}
 .run .top{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:11px 15px;
@@ -195,7 +200,8 @@ footer{padding:34px 0 0;font-size:.78rem;color:var(--faint);line-height:1.9}
     <h1>runlanes</h1>
     <span class="proj" id="proj"></span>
     <span class="sub" id="src">local</span>
-    <a class="ex" id="export" href="/api/export" download="runlanes.html">Export</a>
+    <a class="ex" id="export" href="/api/export" download="runlanes.html" title="Includes run titles taken from your prompts">Export</a>
+    <a class="ex" id="export-redacted" href="/api/export?redact=1" download="runlanes-redacted.html" title="Run titles replaced with Run 1, Run 2, … File paths are kept">Export redacted</a>
     <span class="live"><span class="bw"><i></i><span class="beacon" id="beacon"></span></span>
       <span id="status">connecting…</span></span>
   </div>
@@ -224,6 +230,7 @@ footer{padding:34px 0 0;font-size:.78rem;color:var(--faint);line-height:1.9}
   <div class="card">
     <h2>Shared files</h2>
     <p class="hint">Runs on the left, files two or more of them touched on the right — including across runners that are live on this project together. Edges are observed from the transcripts, not declared. Files only one run touched are that run's own territory and are listed with it instead. A path a shell command named without settling what it did is drawn as contact and listed with the run as not established, because a pattern confident enough to call <code>git checkout -- file</code> a write would invent collisions that never happened. A file in <b style="color:var(--alert)">red</b> is a collision rather than contact: two runs both wrote it while both were running, so neither was working from a settled file. Which edit survived is a question for git — this says only that they were on the same ground at the same time.</p>
+    <p class="hint">Each running agent has a marker that travels to the file it touched most recently: solid for a write, hollow for a read or a shell command. The line flows out to the file for a write and back to the agent for a read. Files a running agent touched in its last few steps are listed even when no other run shares them. Movement follows what the transcript recorded, up to 4 seconds behind, and never guesses where an agent will go next.</p>
     <svg id="graph" role="img" aria-label="Run and shared file graph"></svg>
   </div>
 </section>
@@ -413,12 +420,90 @@ function timeline(runs){
   svg.setAttribute("viewBox",`0 0 ${W} ${H}`);svg.setAttribute("height",H);svg.innerHTML=s;
 }
 
-function graph(runs,shared,el,compact,collide){
+/**
+ * Where each running agent is, and the trips it still has to make.
+ *
+ * The page is redrawn from scratch on every poll, so position lives here and
+ * not in the SVG. A marker only moves for a file event that was not there on
+ * the previous poll: the first poll places agents where they already are
+ * rather than replaying their history as though it were happening now.
+ */
+const motion={seen:new Map(),at:new Map(),trips:new Map(),trail:[],geo:new Map(),marks:[],raf:0};
+const still=()=>matchMedia("(prefers-reduced-motion: reduce)").matches;
+const POLL=4000,TRIP=1100,edge=(id,file)=>id+"\u0000"+file;
+
+function follow(runs,t=Date.now()){
+  const live=runs.filter(r=>r.status==="running"&&(r.fileEvents||[]).length),ids=new Set(live.map(r=>r.id));
+  for(const m of [motion.seen,motion.at,motion.trips])for(const id of [...m.keys()])if(!ids.has(id))m.delete(id);
+  const wanted=new Set();
+  for(const r of live){
+    const key=e=>e.kind+"\u0000"+e.path+"\u0000"+(e.at||"");
+    const seen=motion.seen.get(r.id),fresh=seen?r.fileEvents.filter(e=>!seen.has(key(e))):[];
+    motion.seen.set(r.id,new Set(r.fileEvents.map(key)));
+    // Unstamped events sort last without being latest, so prefer what is new,
+    // then what carries a time, and only then the end of the list.
+    const last=fresh[fresh.length-1]||r.fileEvents.filter(e=>e.at).pop()||r.fileEvents[r.fileEvents.length-1];
+    if(!seen)motion.at.set(r.id,last);
+    else if(fresh.length){
+      const steps=fresh.slice(-5),ms=Math.min(TRIP,(POLL-400)/steps.length);
+      let from=motion.at.get(r.id);
+      motion.trips.set(r.id,still()?[]:steps.map((e,i)=>{const trip={from,to:e,start:t+i*ms,ms};from=e;return trip}));
+      motion.at.set(r.id,last);
+    }
+    wanted.add(motion.at.get(r.id).path);
+    for(const trip of motion.trips.get(r.id)||[])wanted.add(trip.to.path);
+    for(const e of r.fileEvents.slice(-3))wanted.add(e.path);
+  }
+  // Rows keep their place while they are still wanted, so the list does not
+  // reshuffle under a marker that is on its way somewhere.
+  motion.trail=motion.trail.filter(f=>wanted.has(f));
+  for(const f of wanted)if(!motion.trail.includes(f))motion.trail.push(f);
+}
+
+/** A point on the same curve the edge is drawn with. */
+function along([x1,y1,x2,y2],t){
+  const u=1-t,mid=(x1+x2)/2;
+  return[u*u*u*x1+3*u*u*t*mid+3*u*t*t*mid+t*t*t*x2,(u*u*u+3*u*u*t)*y1+(3*u*t*t+t*t*t)*y2];
+}
+
+/** Where a run's marker belongs at time t, or null when it has no drawn edge. */
+function whereIs(id,t){
+  const trip=(motion.trips.get(id)||[]).find(q=>t<q.start+q.ms);
+  const e=trip?trip.to:motion.at.get(id),out=e&&motion.geo.get(edge(id,e.path));
+  if(!out)return null;
+  if(!trip)return{p:along(out,1),e,moving:false};
+  const k=Math.max(0,(t-trip.start)/trip.ms),ease=v=>v*v*(3-2*v);
+  const back=trip.from&&motion.geo.get(edge(id,trip.from.path));
+  // Home along the old line, then out along the new one: cutting straight
+  // across would suggest a link between two files that nothing recorded.
+  if(back&&k<.4)return{p:along(back,1-ease(k/.4)),e:trip.from,moving:true};
+  return{p:along(out,ease(back?(k-.4)/.6:k)),e,moving:true};
+}
+
+function step(){
+  motion.raf=0;
+  const t=Date.now();let busy=false;
+  for(const el of motion.marks){
+    const w=whereIs(el.dataset.mark,t);
+    el.setAttribute("visibility",w?"visible":"hidden");
+    if(!w)continue;
+    busy=busy||w.moving;
+    el.setAttribute("cx",w.p[0]);el.setAttribute("cy",w.p[1]);
+    el.setAttribute("r",w.moving?6:5);
+    el.setAttribute("fill",w.e.kind==="write"?el.getAttribute("stroke"):"var(--panel)");
+  }
+  if(busy)motion.raf=requestAnimationFrame(step);
+}
+
+function graph(runs,shared,el,compact,collide,live){
   const svg=typeof el==="string"?document.getElementById(el):el;
   const hits=new Map((collide||[]).map(c=>[c.file,new Set(c.runs)]));
   // A collision is the sharper claim, so it is never the thing that falls off
   // the end of the list when there are more shared files than rows.
   const hubs=(shared||[]).slice().sort((a,b)=>(hits.has(b.file)?1:0)-(hits.has(a.file)?1:0)).slice(0,compact?8:12);
+  if(live){const all=new Map((shared||[]).map(h=>[h.file,h])),drawn=new Set(hubs.map(h=>h.file));
+    for(const f of motion.trail)if(!drawn.has(f))hubs.push(all.get(f)||{file:f,solo:true,
+      runs:runs.filter(r=>[...(r.reads||[]),...(r.writes||[]),...(r.touched||[])].includes(f)).map(r=>r.id)})}
   if(!svg||!runs.length){if(svg)svg.innerHTML="";return}
   const rowH=compact?26:30,top=compact?16:30,pad=12;
   const W=Math.max(560,(svg.parentElement?.clientWidth||900)-2);
@@ -427,10 +512,19 @@ function graph(runs,shared,el,compact,collide){
   const ay=i=>top+i*rowH+rowH/2,idx=new Map(runs.map((r,i)=>[r.id,i]));
   let s="";
   if(!compact){s+=`<text x="${aX}" y="16" fill="var(--faint)" font-size="11.5" letter-spacing="1.4">RUNS</text>`;
-    s+=`<text x="${fX}" y="16" fill="var(--faint)" font-size="11.5" letter-spacing="1.4">SHARED FILES</text>`}
+    s+=`<text x="${fX}" y="16" fill="var(--faint)" font-size="11.5" letter-spacing="1.4">${live&&motion.trail.length?"SHARED AND RECENT FILES":"SHARED FILES"}</text>`}
+  const here=new Map();
+  if(live){motion.geo.clear();
+    for(const r of runs){const e=motion.at.get(r.id);if(e)here.set(e.path,[...(here.get(e.path)||[]),{r,e}])}}
   hubs.forEach((h,r)=>{const y2=ay(r),hit=hits.get(h.file);h.runs.forEach(id=>{const i=idx.get(id);if(i==null)return;
     const y1=ay(i),x1=aX+aW,x2=fX-10,mid=(x1+x2)/2,clash=hit&&hit.has(id);
-    s+=`<path d="M${x1} ${y1} C ${mid} ${y1}, ${mid} ${y2}, ${x2} ${y2}" fill="none" stroke="${clash?"var(--alert)":tone(runs[i])}" stroke-width="${clash?1.6:1}" opacity="${clash?.85:.28}"/>`})});
+    s+=`<path d="M${x1} ${y1} C ${mid} ${y1}, ${mid} ${y2}, ${x2} ${y2}" fill="none" stroke="${clash?"var(--alert)":tone(runs[i])}" stroke-width="${clash?1.6:1}" opacity="${clash?.85:.28}"/>`;
+    if(!live)return;
+    motion.geo.set(edge(id,h.file),[x1,y1,x2,y2]);
+    const e=motion.at.get(id);
+    // The delay carries the dash phase across a redraw; without it every poll
+    // would snap the flow back to the start.
+    if(e&&e.path===h.file)s+=`<path class="flow${e.kind==="read"?" in":""}" style="animation-delay:-${Date.now()%900}ms" d="M${x1} ${y1} C ${mid} ${y1}, ${mid} ${y2}, ${x2} ${y2}" fill="none" stroke="${clash?"var(--alert)":tone(runs[i])}" stroke-width="2"/>`})});
   runs.forEach((r,i)=>{const y=ay(i),c=tone(r),h=rowH-10;
     s+=`<rect x="${aX}" y="${y-h/2}" width="${aW}" height="${h}" fill="var(--panel-2)" stroke="var(--line)"/>`;
     s+=`<rect x="${aX}" y="${y-h/2}" width="3" height="${h}" fill="${c}"/>`;
@@ -439,11 +533,20 @@ function graph(runs,shared,el,compact,collide){
     s+=`<text x="${aX+aW-9}" y="${y+3.5}" fill="var(--dim)" font-size="11" text-anchor="end">${tok(r,"tokens")}</text>`});
   hubs.forEach((h,r)=>{const y=ay(r),hit=hits.get(h.file);
     s+=`<circle cx="${fX-10}" cy="${y}" r="${hit?3.2:2.5}" fill="${hit?"var(--alert)":"var(--signal)"}"/>`;
-    s+=`<text x="${fX-20}" y="${y+3.5}" fill="var(--faint)" font-size="11.5" text-anchor="end">${h.runs.length}×</text>`;
+    if(!h.solo)s+=`<text x="${fX-20}" y="${y+3.5}" fill="var(--faint)" font-size="11.5" text-anchor="end">${h.runs.length}×</text>`;
     s+=`<text x="${fX}" y="${y+3.5}" fill="${hit?"var(--alert)":"var(--ink)"}" font-size="12">${esc(h.file)}</text>`;
-    if(hit)s+=`<text x="${fX+(h.file||"").length*11.5*0.62+14}" y="${y+3.5}" fill="var(--alert)" font-size="10.5" letter-spacing=".8">BOTH WROTE WHILE BOTH RAN</text>`});
+    if(hit)s+=`<text x="${fX+(h.file||"").length*11.5*0.62+14}" y="${y+3.5}" fill="var(--alert)" font-size="10.5" letter-spacing=".8">BOTH WROTE WHILE BOTH RAN</text>`;
+    const who=here.get(h.file);
+    if(who){const x=fX+(h.file||"").length*12*0.62+14+(hit?200:0),room=Math.floor((W-x-8)/(11*0.62));
+      const said=who.map(({r,e})=>`${cut(r.name||r.id,24)} ${{read:"read",write:"wrote"}[e.kind]||"touched"} it${e.at?" "+ago(e.at)+" ago":""}`).join(", ");
+      if(room>=12)s+=`<text x="${x}" y="${y+3.5}" fill="var(--dim)" font-size="11">${esc(cut(said,room))}</text>`}});
+  if(live)for(const r of runs)if(motion.at.has(r.id))
+    s+=`<circle data-mark="${esc(r.id)}" r="5" stroke="${tone(r)}" stroke-width="2" visibility="hidden"/>`;
   svg.setAttribute("viewBox",`0 0 ${W} ${H}`);svg.setAttribute("preserveAspectRatio","xMinYMin meet");
   svg.setAttribute("height",H);svg.innerHTML=s;
+  if(live){motion.marks=[...svg.querySelectorAll("[data-mark]")];
+    if(motion.raf)cancelAnimationFrame(motion.raf);
+    step()}
 }
 
 /**
@@ -648,7 +751,9 @@ function draw(d){
 
   const labeled=runs.map(r=>({...r,name:(many&&r.sourceLabel?r.sourceLabel+" · ":"")+(r.name||"")}));
   timeline(labeled);
-  graph(labeled,d.nowShared||(now[0]?now[0].shared:[]),"graph",false,d.nowCollisions||(now[0]?now[0].collisions:[]));
+  // A snapshot is frozen, so nothing in it is moving.
+  if(!window.__SNAPSHOT__)follow(labeled);
+  graph(labeled,d.nowShared||(now[0]?now[0].shared:[]),"graph",false,d.nowCollisions||(now[0]?now[0].collisions:[]),!window.__SNAPSHOT__);
   renderDocs(d.documents||[]);
 
   const card=r=>`
@@ -718,7 +823,7 @@ async function tick(){
   let d;
   if(window.__SNAPSHOT__){
     d=window.__SNAPSHOT__;
-    document.getElementById("export").hidden=true;
+    for(const id of["export","export-redacted"])document.getElementById(id).hidden=true;
   }else{
     try{
       const res=await fetch("/api/state",{cache:"no-store"});
