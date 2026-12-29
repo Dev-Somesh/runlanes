@@ -21,10 +21,40 @@ const WRITE_TOOLS = new Set(["Write", "Edit", "MultiEdit", "NotebookEdit"]);
 const cache = new Map();
 
 /**
- * Claude encodes a project path by replacing separators AND whitespace with
- * "-", so "/a/My Repo/b" becomes "-a-My-Repo-b".
+ * Claude encodes a project path by replacing every character that is not a
+ * letter or a digit with "-", one for one: "/a/My_Repo/.b" becomes
+ * "-a-My-Repo--b". Replacing only separators and whitespace left any project
+ * with a dot, an underscore or an ampersand in its path looking empty.
  */
-const encode = (p) => p.replace(/[/\s]+/g, "-");
+const encode = (p) => p.replace(/[^a-zA-Z0-9]/g, "-");
+
+/**
+ * Usage and turns, counted once per model reply.
+ *
+ * A reply is written as one line per content block, and every line repeats
+ * the usage of the whole reply. Adding up lines counted a reply with text and
+ * two tool calls three times. Lines are grouped by message id and the last
+ * one is kept; a line with no id stands alone.
+ */
+function usageTotals(records) {
+  const usage = new Map();
+  const replies = new Set();
+  for (const rec of records) {
+    const msg = rec?.message;
+    if (!msg || typeof msg !== "object") continue;
+    const key = msg.id || rec;
+    if (rec.type === "assistant") replies.add(key);
+    if (msg.usage) usage.set(key, msg.usage);
+  }
+  const out = { tokens: 0, outputTokens: 0, cacheWriteTokens: 0, cacheReadTokens: 0, turns: replies.size };
+  for (const u of usage.values()) {
+    out.tokens += consumedTokens(u);
+    out.outputTokens += u.output_tokens || 0;
+    out.cacheWriteTokens += u.cache_creation_input_tokens || 0;
+    out.cacheReadTokens += u.cache_read_input_tokens || 0;
+  }
+  return out;
+}
 
 function projectDir(cwd, root = ROOT) {
   const direct = path.join(root, encode(cwd));
@@ -85,12 +115,7 @@ function parseRun(file, repoRoot) {
   const unsure = new Set();
   let model = null;
   let effort = null;
-  let tokens = 0;
-  let outputTokens = 0;
-  let cacheWriteTokens = 0;
-  let cacheReadTokens = 0;
   let toolCalls = 0;
-  let turns = 0;
   let first = null;
   let last = null;
   const events = [];
@@ -105,13 +130,6 @@ function parseRun(file, repoRoot) {
     if (!msg || typeof msg !== "object") continue;
     // Skip synthetic/meta model ids like "<synthetic>".
     if (!model && msg.model && !/^<.*>$/.test(msg.model)) model = msg.model;
-    if (msg.usage) {
-      tokens += consumedTokens(msg.usage);
-      outputTokens += msg.usage.output_tokens || 0;
-      cacheWriteTokens += msg.usage.cache_creation_input_tokens || 0;
-      cacheReadTokens += msg.usage.cache_read_input_tokens || 0;
-    }
-    if (rec.type === "assistant") turns++;
     if (Array.isArray(msg.content)) {
       for (const b of msg.content) {
         if (b?.type !== "tool_use") continue;
@@ -154,12 +172,8 @@ function parseRun(file, repoRoot) {
     model,
     effort,
     status: statusFromLastWrite(last),
-    tokens,
-    outputTokens,
-    cacheWriteTokens,
-    cacheReadTokens,
+    ...usageTotals(records),
     toolCalls,
-    turns,
     startedAt: first,
     lastActivityAt: last,
     durationMs: first && last ? new Date(last) - new Date(first) : null,
@@ -175,18 +189,14 @@ function parseRun(file, repoRoot) {
 
 /** Totals for the parent session itself, not its subagents. */
 function sessionTotals(file) {
-  let tokens = 0;
-  let outputTokens = 0;
-  let cacheWriteTokens = 0;
-  let cacheReadTokens = 0;
   let toolCalls = 0;
-  let turns = 0;
   let contextNow = 0;
   let model = null;
   let first = null;
   let last = null;
 
-  for (const rec of readJsonl(file)) {
+  const records = readJsonl(file);
+  for (const rec of records) {
     if (rec.timestamp) {
       first = first || rec.timestamp;
       last = rec.timestamp;
@@ -195,16 +205,11 @@ function sessionTotals(file) {
     if (!msg) continue;
     const m = msg.model;
     if (!model && m && !/^<.*>$/.test(m)) model = m;
-    if (rec.type === "assistant") turns++;
     if (Array.isArray(msg.content)) {
       for (const b of msg.content) if (b?.type === "tool_use") toolCalls++;
     }
     const u = msg.usage;
     if (!u) continue;
-    tokens += consumedTokens(u);
-    outputTokens += u.output_tokens || 0;
-    cacheWriteTokens += u.cache_creation_input_tokens || 0;
-    cacheReadTokens += u.cache_read_input_tokens || 0;
     // Context is the most recent prompt, not a running total.
     contextNow =
       (u.input_tokens || 0) +
@@ -212,8 +217,8 @@ function sessionTotals(file) {
       (u.cache_creation_input_tokens || 0);
   }
   return {
-    tokens, outputTokens, cacheWriteTokens, cacheReadTokens,
-    toolCalls, turns, contextNow, model,
+    ...usageTotals(records),
+    toolCalls, contextNow, model,
     startedAt: first, lastActivityAt: last,
   };
 }
