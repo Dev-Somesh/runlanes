@@ -1,4 +1,6 @@
 import http from "node:http";
+import net from "node:net";
+import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -228,6 +230,55 @@ function readBody(req, limit = 4096) {
   });
 }
 
+/** Hostname from a Host header, lower-cased and without port or brackets. */
+function hostnameOf(host) {
+  try {
+    return new URL(`http://${host}`).hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Why a request should be refused, or null when it is fine.
+ *
+ * Binding to loopback keeps other machines out, not other websites: any page
+ * open in the reader's browser can send requests to 127.0.0.1. Two checks
+ * close that.
+ *
+ * Host: a site can point its own domain at 127.0.0.1 and then read replies as
+ * its own origin. An IP address cannot be repointed that way, so those pass,
+ * along with names that public DNS does not hand out and the tunnel we opened.
+ *
+ * Origin: browsers attach it to every cross-site POST. One that is not this
+ * page must not be able to share the console or stop it. Clients that are not
+ * browsers send none, and are not what this defends against.
+ */
+export function refusal({ method, headers }, tunnelUrl = null) {
+  const host = headers.host || "";
+  const name = hostnameOf(host);
+  const own = os.hostname().toLowerCase();
+  const known =
+    net.isIP(name) ||
+    name === "localhost" ||
+    name.endsWith(".localhost") ||
+    name.endsWith(".local") ||
+    (name && name === own) ||
+    (tunnelUrl && name === new URL(tunnelUrl).hostname.toLowerCase());
+  if (!known) return "Unrecognised host name. Open the console by its IP address or localhost.";
+
+  if (method !== "GET" && method !== "HEAD" && headers.origin !== undefined) {
+    let from = null;
+    try {
+      from = new URL(headers.origin).host;
+    } catch {
+      /* "null", which is what a sandboxed page sends */
+    }
+    if (from !== host.toLowerCase()) return "Cross-site request refused.";
+  }
+  return null;
+}
+
 function listenOn(server, port, host) {
   return new Promise((resolve, reject) => {
     const onErr = (err) => reject(err);
@@ -259,6 +310,7 @@ export function createApp({ cwd, docs = null, since = null, port = 4180, lan = f
   let httpServer = null;
   let bindHost = bound.lan ? "0.0.0.0" : "127.0.0.1";
   let tunnelHandle = null;
+  let closed = false;
 
   const access = () =>
     accessInfo({
@@ -290,7 +342,10 @@ export function createApp({ cwd, docs = null, since = null, port = 4180, lan = f
   }
 
   const handler = (req, res) => {
-    const url = (req.url || "/").split("?")[0];
+    const refused = refusal(req, tunnelHandle?.url);
+    if (refused) return send(res, 403, JSON.stringify({ error: refused }), "application/json");
+
+    const [url, query] = (req.url || "/").split("?");
 
     if (url === "/api/state") {
       try {
@@ -323,6 +378,8 @@ export function createApp({ cwd, docs = null, since = null, port = 4180, lan = f
         });
         res.end(JSON.stringify(access()));
         setTimeout(() => {
+          // Closed in the meantime: rebinding now would bring it back up.
+          if (closed) return;
           setLan(bound.lan)
             .then(() => {
               if (bound.lan && body.tunnel !== false && !tunnelHandle) ensureTunnel();
@@ -343,10 +400,11 @@ export function createApp({ cwd, docs = null, since = null, port = 4180, lan = f
 
     if (url === "/api/export") {
       try {
-        const html = snapshotHtml(fs.readFileSync(UI, "utf8"), buildState(cwd, { docs, since, access: access() }));
+        const redact = new URLSearchParams(query).get("redact") === "1";
+        const html = snapshotHtml(fs.readFileSync(UI, "utf8"), buildState(cwd, { docs, since }), { redact });
         res.writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
-          "Content-Disposition": 'attachment; filename="runlanes.html"',
+          "Content-Disposition": `attachment; filename="runlanes${redact ? "-redacted" : ""}.html"`,
           "Cache-Control": "no-store",
           "X-Content-Type-Options": "nosniff",
         });
@@ -402,6 +460,7 @@ export function createApp({ cwd, docs = null, since = null, port = 4180, lan = f
     access,
     waitTunnel,
     close: async () => {
+      closed = true;
       stopTunnel();
       await closeServer(httpServer);
     },

@@ -76,8 +76,9 @@ test("filterSessions drops runs that went quiet before the cutoff", () => {
 });
 
 test("snapshotHtml injects frozen state and does not invent a fetch", () => {
-  const html = snapshotHtml("<html><script>tick()</script></html>", { cwd: "/tmp/x" });
-  assert.match(html, /window\.__SNAPSHOT__=\{"cwd":"\/tmp\/x","documents":\[\]\}/);
+  const html = snapshotHtml("<html><script>tick()</script></html>", { cwd: "/tmp/x", project: "x" });
+  assert.match(html, /window\.__SNAPSHOT__=\{"cwd":"x","project":"x",.*"documents":\[\]\}/);
+  assert.ok(!html.includes("/tmp/x"), "the absolute path stays on this machine");
   assert.ok(html.indexOf("window.__SNAPSHOT__") < html.indexOf("tick()"));
 });
 

@@ -78,7 +78,17 @@ export function snapshotHtml(uiTemplate, state, { redact = false } = {}) {
   // A PR attachment is about the runs. Documents — plans and skills, whether
   // scoped to the project or to a home directory — do not belong in a file
   // someone will upload.
-  const safe = { ...(redact ? redactState(state) : state), documents: [] };
+  //
+  // Nor does where it was made: the absolute path names the account it ran
+  // under, and the addresses are this machine's place on its network. Neither
+  // means anything to whoever opens the file.
+  const project = state.project || state.access?.project || "";
+  const safe = {
+    ...(redact ? redactState(state) : state),
+    cwd: project,
+    access: { project, urls: [] },
+    documents: [],
+  };
   const payload = JSON.stringify(safe).replace(/</g, "\\u003c");
   return uiTemplate.replace(
     "<script>",
