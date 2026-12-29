@@ -54,7 +54,7 @@ write(path.join(CWD, ".cursor/rules/api.mdc"), "# API rules\nPrefer explicit typ
 // A finished session: a parent that did its own work and two subagents that
 // genuinely overlapped, which is what makes the parallelism figure non-trivial.
 {
-  const enc = CWD.replace(/[/\s]+/g, "-");
+  const enc = CWD.replace(/[^a-zA-Z0-9]/g, "-");
   const proj = path.join(HOME, ".claude", "projects", enc);
   const subs = path.join(proj, "sess-auth-rewrite", "subagents");
 

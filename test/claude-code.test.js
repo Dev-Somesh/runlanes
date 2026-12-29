@@ -9,7 +9,7 @@ import { claudeCode } from "../src/sources/claude-code.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const FIX = path.join(here, "fixtures", "claude-code");
-const encode = (p) => p.replace(/[/\s]+/g, "-");
+const encode = (p) => p.replace(/[^a-zA-Z0-9]/g, "-");
 
 function stage() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "at-cc-"));
@@ -159,4 +159,36 @@ test("a project sees its own plan, and not another project's", () => {
   // a session file. Scanning only session files finds nothing.
   const slugFn = src.slice(src.indexOf("function projectSlugs"));
   assert.match(slugFn, /subagents/, "slug scan must include subagent transcripts");
+});
+
+test("a reply split over several lines is counted once", () => {
+  const { cwd, root } = stage();
+  const usage = { input_tokens: 100, output_tokens: 20, cache_creation_input_tokens: 5, cache_read_input_tokens: 7 };
+  const line = (id, block) =>
+    JSON.stringify({ type: "assistant", timestamp: "2026-01-15T10:00:00.000Z", message: { id, model: "claude-sonnet-5", usage, content: [block] } });
+  const body = [
+    line("m1", { type: "text", text: "reading" }),
+    line("m1", { type: "tool_use", name: "Read", input: { file_path: "src/app.ts" } }),
+    line("m1", { type: "tool_use", name: "Read", input: { file_path: "package.json" } }),
+    line("m2", { type: "text", text: "done" }),
+  ].join("\n");
+  const proj = path.join(root, encode(cwd));
+  fs.writeFileSync(path.join(proj, "sess-1.jsonl"), body);
+  fs.writeFileSync(path.join(proj, "sess-1", "subagents", "agent-split.jsonl"), body);
+  const [session] = claudeCode.sessions({ cwd, root });
+  for (const x of [session.totals, session.runs.find((r) => r.id === "split")]) {
+    assert.equal(x.tokens, 250);
+    assert.equal(x.outputTokens, 40);
+    assert.equal(x.cacheReadTokens, 14);
+    assert.equal(x.turns, 2);
+    assert.equal(x.toolCalls, 2, "each block is still its own tool call");
+  }
+});
+
+test("a project path with punctuation is found", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "at-enc-"));
+  const dir = path.join(root, "-work-R-D-my-app--next");
+  fs.mkdirSync(dir);
+  fs.copyFileSync(path.join(FIX, "parent.jsonl"), path.join(dir, "s.jsonl"));
+  assert.equal(claudeCode.sessions({ cwd: "/work/R&D/my_app/.next", root }).length, 1);
 });
